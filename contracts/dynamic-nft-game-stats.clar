@@ -21,12 +21,33 @@
 
 (define-map token-uri uint (optional (string-ascii 256)))
 
+(define-map equipment-items uint {
+    name: (string-ascii 50),
+    item-type: (string-ascii 20),
+    attack-bonus: uint,
+    defense-bonus: uint,
+    health-bonus: uint,
+    level-requirement: uint,
+    is-active: bool
+})
+
+(define-map character-equipment uint {
+    weapon: (optional uint),
+    armor: (optional uint),
+    accessory: (optional uint)
+})
+
+(define-data-var last-equipment-id uint u0)
+
 (define-constant err-owner-only (err u100))
 (define-constant err-not-token-owner (err u101))
 (define-constant err-token-not-found (err u102))
 (define-constant err-invalid-stats (err u103))
 (define-constant err-insufficient-experience (err u104))
 (define-constant err-max-level-reached (err u105))
+(define-constant err-equipment-not-found (err u106))
+(define-constant err-level-requirement-not-met (err u107))
+(define-constant err-invalid-equipment-type (err u108))
 
 (define-read-only (get-last-token-id)
     (ok (var-get last-token-id))
@@ -65,14 +86,47 @@
 
 (define-read-only (get-character-power (token-id uint))
     (match (map-get? token-metadata token-id)
-        metadata (ok (+ 
-            (* (get level metadata) u10)
-            (get attack metadata)
-            (get defense metadata)
-            (/ (get health metadata) u10)
-        ))
+        metadata (let (
+            (equipment (default-to {weapon: none, armor: none, accessory: none} 
+                        (map-get? character-equipment token-id)))
+            (weapon-bonus (get-equipment-stat-bonus (get weapon equipment) "attack"))
+            (armor-bonus (get-equipment-stat-bonus (get armor equipment) "defense"))
+            (accessory-bonus (get-equipment-stat-bonus (get accessory equipment) "health"))
+        )
+            (ok (+ 
+                (* (get level metadata) u10)
+                (+ (get attack metadata) weapon-bonus)
+                (+ (get defense metadata) armor-bonus)
+                (/ (+ (get health metadata) accessory-bonus) u10)
+            ))
+        )
         (err err-token-not-found)
     )
+)
+
+(define-read-only (get-equipment-stat-bonus (equipment-id (optional uint)) (stat-type (string-ascii 20)))
+    (match equipment-id
+        id (match (map-get? equipment-items id)
+            equipment (if (get is-active equipment)
+                (if (is-eq stat-type "attack")
+                    (get attack-bonus equipment)
+                    (if (is-eq stat-type "defense")
+                        (get defense-bonus equipment)
+                        (if (is-eq stat-type "health")
+                            (get health-bonus equipment)
+                            u0)))
+                u0)
+            u0)
+        u0
+    )
+)
+
+(define-read-only (get-equipment-info (equipment-id uint))
+    (ok (map-get? equipment-items equipment-id))
+)
+
+(define-read-only (get-character-equipment (token-id uint))
+    (ok (map-get? character-equipment token-id))
 )
 
 (define-public (mint-character (name (string-ascii 50)) (to principal))
@@ -216,6 +270,79 @@
             health: new-health
         }))
         (ok new-health)
+    )
+)
+
+(define-public (create-equipment (name (string-ascii 50)) (item-type (string-ascii 20)) 
+                              (attack-bonus uint) (defense-bonus uint) (health-bonus uint) 
+                              (level-requirement uint))
+    (let (
+        (equipment-id (+ (var-get last-equipment-id) u1))
+    )
+        (asserts! (is-eq tx-sender (var-get contract-owner)) err-owner-only)
+        (asserts! (or (is-eq item-type "weapon") 
+                     (or (is-eq item-type "armor") 
+                         (is-eq item-type "accessory"))) err-invalid-equipment-type)
+        (map-set equipment-items equipment-id {
+            name: name,
+            item-type: item-type,
+            attack-bonus: attack-bonus,
+            defense-bonus: defense-bonus,
+            health-bonus: health-bonus,
+            level-requirement: level-requirement,
+            is-active: true
+        })
+        (var-set last-equipment-id equipment-id)
+        (ok equipment-id)
+    )
+)
+
+(define-public (equip-item (token-id uint) (equipment-id uint))
+    (let (
+        (owner (unwrap! (nft-get-owner? game-character token-id) err-token-not-found))
+        (metadata (unwrap! (map-get? token-metadata token-id) err-token-not-found))
+        (equipment (unwrap! (map-get? equipment-items equipment-id) err-equipment-not-found))
+        (current-equipment (default-to {weapon: none, armor: none, accessory: none} 
+                           (map-get? character-equipment token-id)))
+        (item-type (get item-type equipment))
+        (level-requirement (get level-requirement equipment))
+    )
+        (asserts! (is-eq tx-sender owner) err-not-token-owner)
+        (asserts! (>= (get level metadata) level-requirement) err-level-requirement-not-met)
+        (asserts! (get is-active equipment) err-equipment-not-found)
+        (begin
+            (if (is-eq item-type "weapon")
+                (map-set character-equipment token-id (merge current-equipment {weapon: (some equipment-id)}))
+                (if (is-eq item-type "armor")
+                    (map-set character-equipment token-id (merge current-equipment {armor: (some equipment-id)}))
+                    (if (is-eq item-type "accessory")
+                        (map-set character-equipment token-id (merge current-equipment {accessory: (some equipment-id)}))
+                        false)))
+            (ok true)
+        )
+    )
+)
+
+(define-public (unequip-item (token-id uint) (item-type (string-ascii 20)))
+    (let (
+        (owner (unwrap! (nft-get-owner? game-character token-id) err-token-not-found))
+        (current-equipment (default-to {weapon: none, armor: none, accessory: none} 
+                           (map-get? character-equipment token-id)))
+    )
+        (asserts! (is-eq tx-sender owner) err-not-token-owner)
+        (asserts! (or (is-eq item-type "weapon") 
+                     (or (is-eq item-type "armor") 
+                         (is-eq item-type "accessory"))) err-invalid-equipment-type)
+        (begin
+            (if (is-eq item-type "weapon")
+                (map-set character-equipment token-id (merge current-equipment {weapon: none}))
+                (if (is-eq item-type "armor")
+                    (map-set character-equipment token-id (merge current-equipment {armor: none}))
+                    (if (is-eq item-type "accessory")
+                        (map-set character-equipment token-id (merge current-equipment {accessory: none}))
+                        false)))
+            (ok true)
+        )
     )
 )
 
