@@ -39,6 +39,16 @@
 
 (define-data-var last-equipment-id uint u0)
 
+(define-map marketplace-listings uint {
+    seller: principal,
+    price: uint,
+    is-active: bool,
+    listed-at: uint
+})
+
+(define-data-var marketplace-fee-rate uint u250)
+(define-data-var total-marketplace-fees uint u0)
+
 (define-constant err-owner-only (err u100))
 (define-constant err-not-token-owner (err u101))
 (define-constant err-token-not-found (err u102))
@@ -48,6 +58,10 @@
 (define-constant err-equipment-not-found (err u106))
 (define-constant err-level-requirement-not-met (err u107))
 (define-constant err-invalid-equipment-type (err u108))
+(define-constant err-listing-not-found (err u109))
+(define-constant err-insufficient-payment (err u110))
+(define-constant err-cannot-buy-own-character (err u111))
+(define-constant err-listing-inactive (err u112))
 
 (define-read-only (get-last-token-id)
     (ok (var-get last-token-id))
@@ -127,6 +141,18 @@
 
 (define-read-only (get-character-equipment (token-id uint))
     (ok (map-get? character-equipment token-id))
+)
+
+(define-read-only (get-marketplace-listing (token-id uint))
+    (ok (map-get? marketplace-listings token-id))
+)
+
+(define-read-only (get-marketplace-fee-rate)
+    (ok (var-get marketplace-fee-rate))
+)
+
+(define-read-only (calculate-marketplace-fee (price uint))
+    (ok (/ (* price (var-get marketplace-fee-rate)) u10000))
 )
 
 (define-public (mint-character (name (string-ascii 50)) (to principal))
@@ -343,6 +369,73 @@
                         false)))
             (ok true)
         )
+    )
+)
+
+(define-public (list-character-for-sale (token-id uint) (price uint))
+    (let (
+        (owner (unwrap! (nft-get-owner? game-character token-id) err-token-not-found))
+    )
+        (asserts! (is-eq tx-sender owner) err-not-token-owner)
+        (asserts! (> price u0) err-insufficient-payment)
+        (map-set marketplace-listings token-id {
+            seller: tx-sender,
+            price: price,
+            is-active: true,
+            listed-at: stacks-block-height
+        })
+        (ok true)
+    )
+)
+
+(define-public (cancel-listing (token-id uint))
+    (let (
+        (listing (unwrap! (map-get? marketplace-listings token-id) err-listing-not-found))
+        (seller (get seller listing))
+    )
+        (asserts! (is-eq tx-sender seller) err-not-token-owner)
+        (map-set marketplace-listings token-id (merge listing {is-active: false}))
+        (ok true)
+    )
+)
+
+(define-public (buy-character (token-id uint))
+    (let (
+        (listing (unwrap! (map-get? marketplace-listings token-id) err-listing-not-found))
+        (seller (get seller listing))
+        (price (get price listing))
+        (is-active (get is-active listing))
+        (fee (/ (* price (var-get marketplace-fee-rate)) u10000))
+        (seller-payment (- price fee))
+    )
+        (asserts! is-active err-listing-inactive)
+        (asserts! (not (is-eq tx-sender seller)) err-cannot-buy-own-character)
+        (try! (stx-transfer? price tx-sender (as-contract tx-sender)))
+        (try! (as-contract (stx-transfer? seller-payment tx-sender seller)))
+        (var-set total-marketplace-fees (+ (var-get total-marketplace-fees) fee))
+        (try! (nft-transfer? game-character token-id seller tx-sender))
+        (map-set marketplace-listings token-id (merge listing {is-active: false}))
+        (ok true)
+    )
+)
+
+(define-public (withdraw-marketplace-fees)
+    (let (
+        (fees (var-get total-marketplace-fees))
+    )
+        (asserts! (is-eq tx-sender (var-get contract-owner)) err-owner-only)
+        (asserts! (> fees u0) err-insufficient-payment)
+        (try! (as-contract (stx-transfer? fees tx-sender (var-get contract-owner))))
+        (var-set total-marketplace-fees u0)
+        (ok fees)
+    )
+)
+
+(define-public (set-marketplace-fee-rate (new-rate uint))
+    (begin
+        (asserts! (is-eq tx-sender (var-get contract-owner)) err-owner-only)
+        (asserts! (<= new-rate u1000) err-invalid-stats)
+        (ok (var-set marketplace-fee-rate new-rate))
     )
 )
 
