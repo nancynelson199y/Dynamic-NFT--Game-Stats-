@@ -49,6 +49,16 @@
 (define-data-var marketplace-fee-rate uint u250)
 (define-data-var total-marketplace-fees uint u0)
 
+(define-map staked-characters uint {
+    staker: principal,
+    staked-at: uint,
+    last-claim: uint,
+    is-staked: bool
+})
+
+(define-data-var base-reward-rate uint u10)
+(define-data-var total-staking-pool uint u0)
+
 (define-constant err-owner-only (err u100))
 (define-constant err-not-token-owner (err u101))
 (define-constant err-token-not-found (err u102))
@@ -62,6 +72,9 @@
 (define-constant err-insufficient-payment (err u110))
 (define-constant err-cannot-buy-own-character (err u111))
 (define-constant err-listing-inactive (err u112))
+(define-constant err-character-not-staked (err u113))
+(define-constant err-character-already-staked (err u114))
+(define-constant err-no-rewards-available (err u115))
 
 (define-read-only (get-last-token-id)
     (ok (var-get last-token-id))
@@ -153,6 +166,33 @@
 
 (define-read-only (calculate-marketplace-fee (price uint))
     (ok (/ (* price (var-get marketplace-fee-rate)) u10000))
+)
+
+(define-read-only (get-staking-info (token-id uint))
+    (ok (map-get? staked-characters token-id))
+)
+
+(define-read-only (calculate-staking-rewards (token-id uint))
+    (match (map-get? staked-characters token-id)
+        stake-info (if (get is-staked stake-info)
+            (match (map-get? token-metadata token-id)
+                metadata (let (
+                    (blocks-staked (- stacks-block-height (get last-claim stake-info)))
+                    (character-power (unwrap-panic (get-character-power token-id)))
+                    (level-multiplier (get level metadata))
+                    (base-rate (var-get base-reward-rate))
+                    (reward (* blocks-staked (* base-rate (+ level-multiplier (/ character-power u100)))))
+                )
+                    (ok reward)
+                )
+                (err err-token-not-found))
+            (ok u0))
+        (ok u0)
+    )
+)
+
+(define-read-only (get-total-staking-pool)
+    (ok (var-get total-staking-pool))
 )
 
 (define-public (mint-character (name (string-ascii 50)) (to principal))
@@ -436,6 +476,68 @@
         (asserts! (is-eq tx-sender (var-get contract-owner)) err-owner-only)
         (asserts! (<= new-rate u1000) err-invalid-stats)
         (ok (var-set marketplace-fee-rate new-rate))
+    )
+)
+
+(define-public (stake-character (token-id uint))
+    (let (
+        (owner (unwrap! (nft-get-owner? game-character token-id) err-token-not-found))
+        (existing-stake (map-get? staked-characters token-id))
+    )
+        (asserts! (is-eq tx-sender owner) err-not-token-owner)
+        (asserts! (is-none existing-stake) err-character-already-staked)
+        (map-set staked-characters token-id {
+            staker: tx-sender,
+            staked-at: stacks-block-height,
+            last-claim: stacks-block-height,
+            is-staked: true
+        })
+        (ok true)
+    )
+)
+
+(define-public (unstake-character (token-id uint))
+    (let (
+        (stake-info (unwrap! (map-get? staked-characters token-id) err-character-not-staked))
+        (staker (get staker stake-info))
+    )
+        (asserts! (is-eq tx-sender staker) err-not-token-owner)
+        (asserts! (get is-staked stake-info) err-character-not-staked)
+        (try! (claim-staking-rewards token-id))
+        (map-set staked-characters token-id (merge stake-info {is-staked: false}))
+        (ok true)
+    )
+)
+
+(define-public (claim-staking-rewards (token-id uint))
+    (let (
+        (stake-info (unwrap! (map-get? staked-characters token-id) err-character-not-staked))
+        (staker (get staker stake-info))
+        (rewards (unwrap! (calculate-staking-rewards token-id) err-no-rewards-available))
+    )
+        (asserts! (is-eq tx-sender staker) err-not-token-owner)
+        (asserts! (get is-staked stake-info) err-character-not-staked)
+        (asserts! (> rewards u0) err-no-rewards-available)
+        (asserts! (>= (var-get total-staking-pool) rewards) err-insufficient-payment)
+        (try! (as-contract (stx-transfer? rewards tx-sender staker)))
+        (var-set total-staking-pool (- (var-get total-staking-pool) rewards))
+        (map-set staked-characters token-id (merge stake-info {last-claim: stacks-block-height}))
+        (ok rewards)
+    )
+)
+
+(define-public (fund-staking-pool (amount uint))
+    (begin
+        (try! (stx-transfer? amount tx-sender (as-contract tx-sender)))
+        (var-set total-staking-pool (+ (var-get total-staking-pool) amount))
+        (ok amount)
+    )
+)
+
+(define-public (set-base-reward-rate (new-rate uint))
+    (begin
+        (asserts! (is-eq tx-sender (var-get contract-owner)) err-owner-only)
+        (ok (var-set base-reward-rate new-rate))
     )
 )
 
