@@ -59,6 +59,23 @@
 (define-data-var base-reward-rate uint u10)
 (define-data-var total-staking-pool uint u0)
 
+(define-map achievement-definitions uint {
+    name: (string-ascii 50),
+    description: (string-ascii 200),
+    requirement-type: (string-ascii 20),
+    requirement-value: uint,
+    is-active: bool
+})
+
+(define-map player-achievements {player: principal, achievement-id: uint} {
+    earned-at: uint,
+    character-id: (optional uint)
+})
+
+(define-map player-achievement-count principal uint)
+
+(define-data-var last-achievement-id uint u0)
+
 (define-constant err-owner-only (err u100))
 (define-constant err-not-token-owner (err u101))
 (define-constant err-token-not-found (err u102))
@@ -75,6 +92,9 @@
 (define-constant err-character-not-staked (err u113))
 (define-constant err-character-already-staked (err u114))
 (define-constant err-no-rewards-available (err u115))
+(define-constant err-achievement-not-found (err u116))
+(define-constant err-achievement-already-earned (err u117))
+(define-constant err-achievement-requirement-not-met (err u118))
 
 (define-read-only (get-last-token-id)
     (ok (var-get last-token-id))
@@ -193,6 +213,43 @@
 
 (define-read-only (get-total-staking-pool)
     (ok (var-get total-staking-pool))
+)
+
+(define-read-only (get-achievement-definition (achievement-id uint))
+    (ok (map-get? achievement-definitions achievement-id))
+)
+
+(define-read-only (get-player-achievement (player principal) (achievement-id uint))
+    (ok (map-get? player-achievements {player: player, achievement-id: achievement-id}))
+)
+
+(define-read-only (get-player-achievement-count (player principal))
+    (ok (default-to u0 (map-get? player-achievement-count player)))
+)
+
+(define-read-only (check-achievement-eligibility (player principal) (achievement-id uint) (character-id uint))
+    (match (map-get? achievement-definitions achievement-id)
+        achievement (if (get is-active achievement)
+            (match (map-get? token-metadata character-id)
+                metadata (let (
+                    (requirement-type (get requirement-type achievement))
+                    (requirement-value (get requirement-value achievement))
+                    (level (get level metadata))
+                    (wins (get wins metadata))
+                    (power (unwrap-panic (get-character-power character-id)))
+                )
+                    (ok (if (is-eq requirement-type "level")
+                        (>= level requirement-value)
+                        (if (is-eq requirement-type "wins")
+                            (>= wins requirement-value)
+                            (if (is-eq requirement-type "power")
+                                (>= power requirement-value)
+                                false))))
+                )
+                (err err-token-not-found))
+            (ok false))
+        (err err-achievement-not-found)
+    )
 )
 
 (define-public (mint-character (name (string-ascii 50)) (to principal))
@@ -538,6 +595,58 @@
     (begin
         (asserts! (is-eq tx-sender (var-get contract-owner)) err-owner-only)
         (ok (var-set base-reward-rate new-rate))
+    )
+)
+
+(define-public (create-achievement (name (string-ascii 50)) (description (string-ascii 200))
+                                (requirement-type (string-ascii 20)) (requirement-value uint))
+    (let (
+        (achievement-id (+ (var-get last-achievement-id) u1))
+    )
+        (asserts! (is-eq tx-sender (var-get contract-owner)) err-owner-only)
+        (asserts! (or (is-eq requirement-type "level")
+                     (or (is-eq requirement-type "wins")
+                         (is-eq requirement-type "power"))) err-invalid-stats)
+        (map-set achievement-definitions achievement-id {
+            name: name,
+            description: description,
+            requirement-type: requirement-type,
+            requirement-value: requirement-value,
+            is-active: true
+        })
+        (var-set last-achievement-id achievement-id)
+        (ok achievement-id)
+    )
+)
+
+(define-public (claim-achievement (achievement-id uint) (character-id uint))
+    (let (
+        (achievement (unwrap! (map-get? achievement-definitions achievement-id) err-achievement-not-found))
+        (owner (unwrap! (nft-get-owner? game-character character-id) err-token-not-found))
+        (existing-achievement (map-get? player-achievements {player: tx-sender, achievement-id: achievement-id}))
+        (is-eligible (unwrap! (check-achievement-eligibility tx-sender achievement-id character-id) err-achievement-requirement-not-met))
+    )
+        (asserts! (is-eq tx-sender owner) err-not-token-owner)
+        (asserts! (get is-active achievement) err-achievement-not-found)
+        (asserts! (is-none existing-achievement) err-achievement-already-earned)
+        (asserts! is-eligible err-achievement-requirement-not-met)
+        (map-set player-achievements {player: tx-sender, achievement-id: achievement-id} {
+            earned-at: stacks-block-height,
+            character-id: (some character-id)
+        })
+        (map-set player-achievement-count tx-sender 
+            (+ (default-to u0 (map-get? player-achievement-count tx-sender)) u1))
+        (ok true)
+    )
+)
+
+(define-public (toggle-achievement-status (achievement-id uint) (active bool))
+    (let (
+        (achievement (unwrap! (map-get? achievement-definitions achievement-id) err-achievement-not-found))
+    )
+        (asserts! (is-eq tx-sender (var-get contract-owner)) err-owner-only)
+        (map-set achievement-definitions achievement-id (merge achievement {is-active: active}))
+        (ok true)
     )
 )
 
