@@ -656,3 +656,34 @@
         (ok (var-set contract-owner new-owner))
     )
 )
+
+(define-map operator-approvals {owner: principal, operator: principal} bool)
+
+(define-read-only (get-operator-approval (owner principal) (operator principal))
+    (ok (default-to false (map-get? operator-approvals {owner: owner, operator: operator})))
+)
+
+(define-read-only (is-approved-or-owner (token-id uint) (spender principal))
+    (match (nft-get-owner? game-character token-id)
+        owner (ok (or (is-eq spender owner) (default-to false (map-get? operator-approvals {owner: owner, operator: spender}))))
+        (err err-token-not-found)
+    )
+)
+
+(define-public (set-operator-approval (operator principal) (approved bool))
+    (begin
+        (map-set operator-approvals {owner: tx-sender, operator: operator} approved)
+        (ok approved)
+    )
+)
+
+(define-public (safe-transfer (token-id uint) (recipient principal))
+    (let (
+        (owner (unwrap! (nft-get-owner? game-character token-id) err-token-not-found))
+        (approved (or (is-eq tx-sender owner) (default-to false (map-get? operator-approvals {owner: owner, operator: tx-sender}))))
+    )
+        (asserts! approved err-not-token-owner)
+        (try! (nft-transfer? game-character token-id owner recipient))
+        (ok true)
+    )
+)
